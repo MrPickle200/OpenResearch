@@ -1407,8 +1407,9 @@ async fn codex_exec_one_shot(
     if tool_free {
         cmd.args(NO_TOOLS.iter().flat_map(|switch| ["-c", switch]));
     }
-    cmd.arg(&message)
-        .stdin(Stdio::null())
+    // Windows batch launchers reject multiline arguments. Codex reads "-" to EOF.
+    cmd.arg("-")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -1437,17 +1438,22 @@ async fn codex_exec_one_shot(
     let deadline = tokio::time::Instant::now() + request.timeout;
     let timeout = request.timeout.as_secs();
     let mut child = cmd.spawn()?;
+    let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
     // Detached: a caller that gives up must not drop, and so kill, a child saving a sign-in.
-    let (status, last, error, usage) = tokio::spawn(async move {
+    let (status, sent, last, error, usage) = tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         // Keep the last agent message: a chatty run may narrate before it
         // answers, and the reply is what it settled on.
         let mut last = None;
         let mut error = None;
         let mut usage = None;
-        let finished = tokio::time::timeout_at(deadline, async {
-            while let Ok(Some(line)) = lines.next_line().await {
+        let send = async move {
+            use tokio::io::AsyncWriteExt;
+            stdin.write_all(message.as_bytes()).await
+        };
+        let receive = async {
+            while let Some(line) = lines.next_line().await? {
                 if tool_free {
                     if let Some(refusal) = exec_line_tool(&line) {
                         let _ = child.kill().await;
@@ -1463,21 +1469,23 @@ async fn codex_exec_one_shot(
                 }
             }
             Ok(child.wait().await?)
-        })
-        .await;
-        let Ok(status) = finished else {
+        };
+        let finished =
+            tokio::time::timeout_at(deadline, async { tokio::join!(send, receive) }).await;
+        let Ok((sent, status)) = finished else {
             crate::process::ask_agent_to_stop(&mut child, None).await;
             return Err(anyhow!("timed out after {timeout}s"));
         };
-        Ok((status?, last, error, usage))
+        Ok((status?, sent, last, error, usage))
     })
     .await??;
-    match (status.success(), last, error) {
-        (_, _, Some(error)) if error.is::<super::OneShotAuthError>() => Err(error),
-        (true, Some(text), _) => Ok(OneShotReply { text, usage }),
-        (_, _, Some(error)) => Err(error),
-        (true, None, None) => Err(anyhow!("returned no reply")),
-        (false, _, None) => Err(anyhow!("{status}")),
+    match (status.success(), last, error, sent) {
+        (_, _, Some(error), _) if error.is::<super::OneShotAuthError>() => Err(error),
+        (true, Some(text), _, Ok(())) => Ok(OneShotReply { text, usage }),
+        (_, _, Some(error), _) => Err(error),
+        (false, _, None, _) => Err(anyhow!("{status}")),
+        (true, _, None, Err(error)) => Err(anyhow!("Could not send the prompt to Codex: {error}")),
+        (true, None, None, Ok(())) => Err(anyhow!("returned no reply")),
     }
 }
 
@@ -6823,6 +6831,56 @@ requires_openai_auth = false
         assert_eq!(codex_sandbox(Some(PermissionMode::Bypass)), None);
         // No mode set → the balanced default, never an accidental full-access.
         assert_eq!(codex_sandbox(None), Some("workspace-write"));
+    }
+
+    #[tokio::test]
+    async fn codex_one_shot_sends_the_prompt_to_eof_and_preserves_early_exit() {
+        let dir = crate::local::git::TemporaryDirectory::new("orx-codex-stdin").unwrap();
+        let input = dir.path().join("input");
+        let prompt = "First line\n\"quoted\" & 100% tiếng Việt 🦀\n".repeat(8192);
+        let request = OneShot {
+            profile: None,
+            system: "Summarize.",
+            prompt: &prompt,
+            quality: OneShotQuality::Cheap,
+            model: None,
+            timeout: Duration::from_secs(10),
+        };
+        let answer = r#"{"type":"item.completed","item":{"type":"agent_message","text":"done"}}"#;
+        #[cfg(windows)]
+        let bin = {
+            let bin = dir.path().join("codex.cmd");
+            std::fs::write(
+                &bin,
+                format!(
+                    "@echo off\r\n\"{}\" -c cat > \"{}\"\r\necho {answer}\r\n",
+                    crate::local::bash::program().to_string_lossy(),
+                    input.display()
+                ),
+            )
+            .unwrap();
+            bin
+        };
+        #[cfg(unix)]
+        let bin = {
+            let bin = dir.path().join("codex");
+            let script = format!("#!/bin/sh\ncat > '{}'\necho '{answer}'\n", input.display());
+            orx_test_support::write_executable(&bin, script, 0o755).unwrap();
+            bin
+        };
+        let reply = codex_exec_one_shot(&bin, request, true).await.unwrap();
+        assert_eq!(reply.text, "done");
+        assert_eq!(
+            std::fs::read_to_string(input).unwrap(),
+            format!("Summarize.\n\n{prompt}")
+        );
+
+        #[cfg(windows)]
+        std::fs::write(&bin, "@exit /b 42\r\n").unwrap();
+        #[cfg(unix)]
+        std::fs::write(&bin, "#!/bin/sh\nexit 42\n").unwrap();
+        let error = codex_exec_one_shot(&bin, request, false).await.unwrap_err();
+        assert!(error.to_string().contains("42"), "{error}");
     }
 
     /// A `codex exec` that prints `lines`, keeping the switches it was given in `args`.
