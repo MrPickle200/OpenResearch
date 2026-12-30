@@ -6892,7 +6892,7 @@ requires_openai_auth = false
             .map(|line| format!("printf '%s\\n' '{line}'\n"))
             .collect();
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n{printed}",
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' \"$@\" > '{}'\n{printed}",
             dir.join("args").display()
         );
         orx_test_support::write_executable(&bin, script, 0o755).unwrap();
